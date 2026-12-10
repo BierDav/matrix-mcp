@@ -32,7 +32,12 @@ never falls back to the bearer.
   backup. The log says `recovered the managed device` when it worked.
 - While that runs, the split-brain self-heal does not judge the device (its
   keys are still on their way up), so it cannot wipe the store it waits on.
-- Other accounts behave exactly as upstream.
+- `read_recent_messages` and `read_thread` wait for the key backup pull they
+  start on undecryptable events, then read once more. Upstream pulls in the
+  background and only a later read decrypts; with a new, empty store per pod
+  that would make the first read of every encrypted room come back opaque.
+  This applies to every account.
+- Other accounts otherwise behave exactly as upstream.
 
 ## Who writes the session file
 
