@@ -65,8 +65,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.93
+      # The toolchain upstream's CI (.forgejo/workflows/ci.yml) pins: its
+      # clippy knows the lints Cargo.toml configures.
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # v1
         with:
+          toolchain: "1.98.0"
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install cmake
