@@ -22,7 +22,7 @@
 //!
 //! * **Per-room cooldown** — a pull for room R completed less than
 //!   [`COOLDOWN`] ago short-circuits to `None`. Self-healing reads
-//!   (`spawn_key_backup_pull_if_needed`) get this for free; the
+//!   (`pull_key_backup_if_needed`) get this for free; the
 //!   explicit `request_room_keys` tool surfaces the rejection so the
 //!   caller knows to wait.
 //! * **Global concurrency cap** — at most [`MAX_CONCURRENT`] pulls
@@ -126,7 +126,7 @@ impl KeyBackupGate {
     /// * `Ok(Some(permit))` — proceed with the pull.
     /// * `Ok(None)` — silent skip (cooldown still active for this
     ///   `(caller, room)`). Use this branch in detached helpers like
-    ///   `spawn_key_backup_pull_if_needed`.
+    ///   `pull_key_backup_if_needed`.
     /// * `Err(reason)` — global concurrency cap reached. Surface to
     ///   the caller in explicit tool invocations.
     ///

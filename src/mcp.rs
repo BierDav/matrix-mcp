@@ -2603,32 +2603,39 @@ impl MatrixMcpService {
                 ErrorData::invalid_params(format!("not joined to {room_id}"), None)
             })?;
 
-            let mut opts = MessagesOptions::new(params.direction.to_matrix_direction());
-            opts.limit = capped_message_limit(params.limit).into();
-            opts.from = params.from.clone();
-            opts.to = params.to.clone();
-            let messages = room
-                .messages(opts)
-                .await
-                .map_err(|e| ErrorData::internal_error(format!("fetch /messages: {e}"), None))?;
-
-            let start_token = messages.start;
-            let end_token = messages.end;
-            let events = read_events_from_chunk(messages.chunk);
-            // If we surfaced any unable_to_decrypt events, kick a
-            // server-side key-backup pull in the background. Best-effort:
-            // sessions in backup self-heal on the next read; sessions
+            let fetch = || async {
+                let mut opts = MessagesOptions::new(params.direction.to_matrix_direction());
+                opts.limit = capped_message_limit(params.limit).into();
+                opts.from = params.from.clone();
+                opts.to = params.to.clone();
+                room.messages(opts)
+                    .await
+                    .map_err(|e| ErrorData::internal_error(format!("fetch /messages: {e}"), None))
+            };
+            let mut messages = fetch().await?;
+            // If we surfaced any unable_to_decrypt events, pull the room's
+            // keys from server-side key backup and read once more. Sessions
             // that were never backed up stay opaque.
             let caller_sub = identity_from_ctx(&ctx)
                 .map(|i| i.mas_subject)
                 .unwrap_or_default();
-            spawn_key_backup_pull_if_needed(
+            let first = read_events_from_chunk(messages.chunk.clone());
+            let events = if pull_key_backup_if_needed(
                 &self.key_backup_gate,
                 &caller_sub,
                 &client,
                 &room_id,
-                &events,
-            );
+                &first,
+            )
+            .await
+            {
+                messages = fetch().await?;
+                read_events_from_chunk(messages.chunk.clone())
+            } else {
+                first
+            };
+            let start_token = messages.start;
+            let end_token = messages.end;
             let count = events.len();
             let res = structured_result(&ReadRecentMessagesResult {
                 events,
@@ -2714,26 +2721,36 @@ impl MatrixMcpService {
             // don't ask for zero events.
             let limit = params.limit.clamp(1, MAX_THREAD_LIMIT);
 
-            let opts = RelationsOptions {
-                include_relations: IncludeRelations::RelationsOfType(RelationType::Thread),
-                limit: Some(limit.into()),
-                ..Default::default()
+            let fetch = || async {
+                let opts = RelationsOptions {
+                    include_relations: IncludeRelations::RelationsOfType(RelationType::Thread),
+                    limit: Some(limit.into()),
+                    ..Default::default()
+                };
+                room.relations(root_event_id.clone(), opts)
+                    .await
+                    .map_err(|e| {
+                        ErrorData::internal_error(format!("fetch thread relations: {e}"), None)
+                    })
             };
-            let relations = room.relations(root_event_id, opts).await.map_err(|e| {
-                ErrorData::internal_error(format!("fetch thread relations: {e}"), None)
-            })?;
-
-            let events = read_events_from_chunk(relations.chunk);
+            let first = read_events_from_chunk(fetch().await?.chunk);
             let caller_sub = identity_from_ctx(&ctx)
                 .map(|i| i.mas_subject)
                 .unwrap_or_default();
-            spawn_key_backup_pull_if_needed(
+            // As in read_recent_messages: pull from key backup, read again.
+            let events = if pull_key_backup_if_needed(
                 &self.key_backup_gate,
                 &caller_sub,
                 &client,
                 &room_id,
-                &events,
-            );
+                &first,
+            )
+            .await
+            {
+                read_events_from_chunk(fetch().await?.chunk)
+            } else {
+                first
+            };
             let count = events.len();
             let res = structured_result(&ReadThreadResult { events });
             Ok::<_, ErrorData>((res, count))
@@ -8482,31 +8499,36 @@ pub fn token_from_ctx(ctx: &RequestContext<RoleServer>) -> Option<AccessToken> {
     parts.extensions.get::<AccessToken>().cloned()
 }
 
-/// Fire-and-forget: if any of `events` came back as
-/// `unable_to_decrypt`, kick a server-side key-backup pull for that
-/// room so subsequent reads can decrypt. Backup downloads run async
-/// inside a spawned task; failures are logged at `warn!` and
-/// discarded. No-op when no undecryptable events are present.
+/// If any of `events` came back as `unable_to_decrypt`, pull that
+/// room's keys from server-side key backup and wait for the pull, so
+/// the caller can read the events again and return them decrypted.
+/// Returns whether a pull completed. Failures are logged at `warn!`.
+/// No-op when no undecryptable events are present.
 ///
 /// This automates the recovery path the AI used to have to walk
 /// users through (Element → Settings → Sessions → verify, then
-/// re-pull key backup). For sessions that exist in backup this
-/// self-heals over the next sync cycle; for sessions that were
-/// never backed up there's no in-protocol recovery and the response
-/// to the caller still surfaces the undecryptable status.
-fn spawn_key_backup_pull_if_needed(
+/// re-pull key backup). For sessions that were never backed up
+/// there's no in-protocol recovery and the response to the caller
+/// still surfaces the undecryptable status.
+///
+/// In this fork the read waits for the pull. Upstream ran it in a spawned
+/// task, so only a later read decrypted. With a managed device every new
+/// pod starts with an empty store, and the first read of each encrypted
+/// room would come back undecryptable; waiting costs that read about a
+/// second instead.
+async fn pull_key_backup_if_needed(
     gate: &crate::key_backup_gate::KeyBackupGate,
     caller_sub: &str,
     client: &matrix_sdk::Client,
     room_id: &matrix_sdk::ruma::RoomId,
     events: &[ReadEvent],
-) {
+) -> bool {
     let undecryptable = events
         .iter()
         .filter(|e| e.status == "unable_to_decrypt")
         .count();
     if undecryptable == 0 {
-        return;
+        return false;
     }
     // Per-(caller, room) cooldown + global concurrency. Auto-pull is
     // best-effort recovery for self-healing reads, so we silently
@@ -8521,7 +8543,7 @@ fn spawn_key_backup_pull_if_needed(
                 undecryptable,
                 "skip auto key-backup pull: per-room cooldown active"
             );
-            return;
+            return false;
         }
         Err(busy) => {
             tracing::debug!(
@@ -8529,38 +8551,42 @@ fn spawn_key_backup_pull_if_needed(
                 undecryptable,
                 "skip auto key-backup pull: {busy}"
             );
-            return;
+            return false;
         }
     };
-    let client = client.clone();
-    let room_id: OwnedRoomId = room_id.to_owned();
-    tokio::spawn(async move {
-        let backups = client.encryption().backups();
-        let pull = backups.download_room_keys_for_room(&room_id);
-        match tokio::time::timeout(crate::key_backup_gate::PER_PULL_TIMEOUT, pull).await {
-            Ok(Ok(())) => {
-                permit.record_success();
-                tracing::debug!(
-                    %room_id,
-                    undecryptable,
-                    "kicked off key-backup pull for undecryptable events"
-                );
-            }
-            Ok(Err(e)) => tracing::warn!(
+    let backups = client.encryption().backups();
+    let pull = backups.download_room_keys_for_room(room_id);
+    let pulled = match tokio::time::timeout(crate::key_backup_gate::PER_PULL_TIMEOUT, pull).await {
+        Ok(Ok(())) => {
+            permit.record_success();
+            tracing::debug!(
+                %room_id,
+                undecryptable,
+                "pulled key backup for undecryptable events"
+            );
+            true
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(
                 %room_id,
                 undecryptable,
                 error = %e,
                 "key-backup pull failed; undecryptable events stay undecryptable"
-            ),
-            Err(_) => tracing::warn!(
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
                 %room_id,
                 undecryptable,
                 timeout_secs = crate::key_backup_gate::PER_PULL_TIMEOUT.as_secs(),
                 "key-backup pull timed out; aborting to free the gate permit"
-            ),
+            );
+            false
         }
-        drop(permit);
-    });
+    };
+    drop(permit);
+    pulled
 }
 
 /// Fire-and-forget: send an `m.notice` audit event into the user's
