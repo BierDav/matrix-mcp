@@ -50,9 +50,9 @@ FROM gcr.io/distroless/cc-debian12:nonroot@sha256:e2d29aec8061843706b7e484c444f7
 # package back to its repository — without it the GHCR package page shows no
 # code, no README and no licence, which is a poor front door for something
 # people are meant to self-host.
-LABEL org.opencontainers.image.source="https://github.com/jlxq0/matrix-mcp" \
-      org.opencontainers.image.url="https://github.com/jlxq0/matrix-mcp" \
-      org.opencontainers.image.documentation="https://github.com/jlxq0/matrix-mcp#readme" \
+LABEL org.opencontainers.image.source="https://github.com/BierDav/matrix-mcp" \
+      org.opencontainers.image.url="https://github.com/BierDav/matrix-mcp" \
+      org.opencontainers.image.documentation="https://github.com/BierDav/matrix-mcp/blob/patched/docs/managed-device.md" \
       org.opencontainers.image.title="matrix-mcp" \
       org.opencontainers.image.description="Remote MCP server exposing Matrix — including E2EE rooms — to AI clients, with a Claude Code channel surface" \
       org.opencontainers.image.licenses="MIT"

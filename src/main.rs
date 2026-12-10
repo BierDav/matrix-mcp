@@ -20,6 +20,7 @@ mod content_sandbox;
 mod device_identity;
 mod key_backup_gate;
 mod last_used;
+mod managed_device;
 mod mas;
 mod matrix_client;
 mod mcp;
@@ -124,8 +125,22 @@ fn build_app(cfg: Config) -> Result<Router> {
     // Shared by the channel mount (which registers sessions) and the client
     // cache (whose sync tasks push to them).
     let channel_registry = channel::ChannelRegistry::new();
+    let managed = managed_device::ManagedDevice::from_env()?;
+    if let Some(m) = &managed {
+        info!(
+            mxid = %m.user_id,
+            device_id = %m.device_id,
+            recovery_key = m.recovery_key.is_some(),
+            "driving this account with a managed device"
+        );
+    }
     let clients = MatrixClientCache::new(cfg.homeserver_url.clone(), store)
-        .with_channel(channel_registry.clone());
+        .with_channel(channel_registry.clone())
+        .with_managed(managed);
+    if clients.has_managed() {
+        let warm = clients.clone();
+        tokio::spawn(async move { warm.warm_managed().await });
+    }
     // Shared across SetupState (recover flow) and MatrixMcpService
     // (request_room_keys tool + auto-pull helper) so all room-key
     // backup pulls go through the same concurrency cap + per-room

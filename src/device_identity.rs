@@ -169,7 +169,7 @@ fn persist_atomic(path: &Path, content: &str) -> Result<()> {
 /// non-empty, length ≤ [`MAX_DEVICE_ID_LEN`], characters in `[A-Za-z0-9_-]`.
 /// Matrix is more permissive but we're deliberately conservative so the
 /// id is safe to embed in OAuth scopes, log lines, and filenames.
-fn validate_device_id(s: &str) -> bool {
+pub fn validate_device_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_DEVICE_ID_LEN
         && s.chars()

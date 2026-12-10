@@ -128,6 +128,14 @@ pub struct MatrixClientCache {
     /// and a restart is a fresh chance to heal a genuinely new occurrence
     /// rather than a state to carry forward.
     healed: Arc<RwLock<HashSet<String>>>,
+    /// The account this deployment drives with its own device, if any. See
+    /// [`crate::managed_device`].
+    managed: Option<Arc<crate::managed_device::ManagedDevice>>,
+    /// True while the managed device's client is being built, published and
+    /// recovered at start. [`Self::verify_or_heal`] must not judge a device
+    /// whose keys are still on their way up: it would wipe the store it is
+    /// waiting on.
+    managed_warming: Arc<AtomicBool>,
 }
 
 impl MatrixClientCache {
@@ -138,6 +146,132 @@ impl MatrixClientCache {
             inner: Arc::new(RwLock::new(HashMap::new())),
             channel: None,
             healed: Arc::new(RwLock::new(HashSet::new())),
+            managed: None,
+            managed_warming: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Drive `managed.user_id` with this deployment's own device instead of
+    /// the bearer of each request. See [`crate::managed_device`].
+    #[must_use]
+    pub fn with_managed(mut self, managed: Option<crate::managed_device::ManagedDevice>) -> Self {
+        // Warming from the start, not from when the warm-up task first runs:
+        // a request that arrives in between must not judge the new device.
+        self.managed_warming = Arc::new(AtomicBool::new(managed.is_some()));
+        self.managed = managed.map(Arc::new);
+        self
+    }
+
+    /// Whether a managed device is configured.
+    #[must_use]
+    pub const fn has_managed(&self) -> bool {
+        self.managed.is_some()
+    }
+
+    /// The managed device, if `mxid` is the managed account.
+    fn managed_for(&self, mxid: &str) -> Option<&Arc<crate::managed_device::ManagedDevice>> {
+        self.managed.as_ref().filter(|m| m.manages(mxid))
+    }
+
+    /// Build the managed account's client at start, wait until the
+    /// homeserver announces its device keys, then import the cross-signing and
+    /// key backup keys with the configured recovery key.
+    ///
+    /// Runs before any request needs the client, so the first tool call finds
+    /// a published, cross-signed device instead of racing the upload. Every
+    /// failure is logged and leaves the client usable: a device that is not
+    /// cross-signed still reads unencrypted rooms, and the next start tries
+    /// again.
+    pub async fn warm_managed(&self) {
+        let Some(managed) = self.managed.clone() else {
+            return;
+        };
+        let mxid = managed.user_id.clone();
+        let identity = AuthenticatedIdentity {
+            mas_subject: format!("managed:{mxid}"),
+            mxid: mxid.clone(),
+            device_id: Some(managed.device_id.clone()),
+            raw_scope: None,
+            exp: None,
+        };
+        let cell = {
+            let mut guard = self.inner.write().await;
+            Arc::clone(
+                guard
+                    .entry(mxid.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+            )
+        };
+        let built = cell
+            .get_or_try_init(|| async {
+                self.build_cached(&identity, &managed.access_token)
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .cloned();
+        let cached = match built {
+            Ok(cached) => cached,
+            Err(e) => {
+                warn!(mxid = %mxid, error = ?e, "could not build the managed device's client");
+                self.managed_warming.store(false, Ordering::Release);
+                return;
+            }
+        };
+        let client = cached.client.clone();
+        let check_mxid = mxid.clone();
+        let waited = wait_for_publish(
+            || verify_device_keys_published(&client, &check_mxid),
+            MANAGED_PUBLISH_CEILING,
+            Duration::from_secs(2),
+        )
+        .await;
+        if waited == PublishWait::Published {
+            cached.keys_verified.store(true, Ordering::Release);
+            info!(mxid = %mxid, device_id = %managed.device_id, "managed device keys published");
+        } else {
+            warn!(
+                mxid = %mxid,
+                device_id = %managed.device_id,
+                outcome = ?waited,
+                "managed device keys not announced by the homeserver yet; not recovering"
+            );
+        }
+        self.managed_warming.store(false, Ordering::Release);
+        if waited != PublishWait::Published {
+            return;
+        }
+        let Some(key) = managed.recovery_key.as_deref() else {
+            info!(mxid = %mxid, "no recovery key configured; managed device stays unverified");
+            return;
+        };
+        let complete = client
+            .encryption()
+            .cross_signing_status()
+            .await
+            .is_some_and(|s| s.is_complete());
+        if complete {
+            info!(mxid = %mxid, "managed device already holds the cross-signing keys");
+            return;
+        }
+        match client.encryption().recovery().recover(key).await {
+            Ok(()) => {
+                if let Some(me) = client.user_id() {
+                    let _ = client.encryption().request_user_identity(me).await;
+                }
+                let backup = client.encryption().backups().are_enabled().await;
+                info!(
+                    mxid = %mxid,
+                    device_id = %managed.device_id,
+                    key_backup_enabled = backup,
+                    "recovered the managed device: cross-signed, key backup key imported"
+                );
+            }
+            Err(e) => warn!(
+                mxid = %mxid,
+                error = %e,
+                "recovery with the configured recovery key failed; managed device stays unverified"
+            ),
         }
     }
 
@@ -302,6 +436,15 @@ impl MatrixClientCache {
         identity: &AuthenticatedIdentity,
         access_token: &str,
     ) -> Result<Arc<Client>> {
+        // The managed account talks to the homeserver as this deployment's
+        // own device; the request's bearer only authenticated the request.
+        if let Some(managed) = self.managed_for(&identity.mxid) {
+            let mut managed_identity = identity.clone();
+            managed_identity.device_id = Some(managed.device_id.clone());
+            return self
+                .for_user_inner(&managed_identity, &managed.access_token, false)
+                .await;
+        }
         self.for_user_inner(identity, access_token, false).await
     }
 
@@ -421,6 +564,11 @@ impl MatrixClientCache {
         retry: bool,
     ) -> Result<Arc<Client>> {
         if cached.keys_verified.load(Ordering::Acquire) {
+            return Ok(cached.client.clone());
+        }
+        if self.managed_for(&identity.mxid).is_some()
+            && self.managed_warming.load(Ordering::Acquire)
+        {
             return Ok(cached.client.clone());
         }
         match verify_device_keys_published(&cached.client, &identity.mxid).await {
@@ -888,6 +1036,12 @@ fn is_permanent_auth_failure(msg: &str) -> bool {
 /// log says the **wait** expired rather than that keys are unpublished, and
 /// the number is then the thing to revisit.
 const PUBLISH_CEILING: Duration = Duration::from_secs(20);
+
+/// How long [`MatrixClientCache::warm_managed`] waits for a new managed
+/// device's keys. Generous: nothing waits on it, and matrix-sdk uploads the
+/// keys from the sync loop, whose first request can queue behind a slow
+/// homeserver.
+const MANAGED_PUBLISH_CEILING: Duration = Duration::from_mins(10);
 
 /// How often the wait re-asks.
 ///
