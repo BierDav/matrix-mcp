@@ -123,7 +123,7 @@ jobs:
       - name: Smoke test
         run: |
           set -uo pipefail
-          out="$(docker run --rm local-matrix-mcp:${{ matrix.suffix }} 2>&1)"
+          out="$(docker run --rm local-matrix-mcp:${{ matrix.suffix }} 2>&1)" || true
           echo "$out"
           echo "$out" | grep -q "MATRIX_MCP_RESOURCE_URL\|required env var"
 
