@@ -46,6 +46,7 @@ use rmcp::{ErrorData, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument as _, Span, warn};
 
+use crate::attachment::{Attachment, SendContactParams, SendFileBytesParams};
 use crate::audit::{self, outcome};
 use crate::audit_room;
 use crate::auth::AccessToken;
@@ -5588,6 +5589,52 @@ impl MatrixMcpService {
         .await
     }
 
+    #[tool(
+        description = "Send file bytes as a Matrix attachment. For a local file, use a client that reads and encodes the file directly, such as prism matrix-send-file when available.",
+        annotations(
+            title = "Send file bytes",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    #[allow(clippy::needless_pass_by_value)]
+    async fn send_file_bytes(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<SendFileBytesParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        self.send_attachment(
+            ctx,
+            params.room_id,
+            params.caption,
+            "send_file_bytes",
+            || Attachment::from_base64(params.source, self.upload_max_bytes),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Share a contact in a Matrix room as an importable .vcf (vCard) attachment. Look up the contact first and pass the name, phone numbers and emails to share.",
+        annotations(
+            title = "Share contact",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    #[allow(clippy::needless_pass_by_value)]
+    async fn send_contact(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<SendContactParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        self.send_attachment(ctx, params.room_id, params.caption, "send_contact", || {
+            Attachment::from_contact(&params.contact)
+        })
+        .await
+    }
+
     /// Send a video from an HTTPS URL. Content-Type must start with
     /// `video/`.
     #[tool(
@@ -7948,6 +7995,44 @@ impl MediaKind {
 }
 
 impl MatrixMcpService {
+    async fn send_attachment(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        room_id: String,
+        caption: Option<String>,
+        tool: &'static str,
+        attachment: impl FnOnce() -> Result<Attachment, ErrorData>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let mxid = identity_from_ctx(&ctx).map_or_else(String::new, |identity| identity.mxid);
+        let span = make_tool_span(tool, &mxid, Some(&room_id));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Write)?;
+            let room_id: OwnedRoomId = room_id
+                .parse()
+                .map_err(|e| ErrorData::invalid_params(format!("invalid room_id: {e}"), None))?;
+            let attachment = attachment()?;
+            if attachment.len() > self.upload_max_bytes {
+                return Err(ErrorData::invalid_params(
+                    "attachment exceeds upload limit",
+                    None,
+                ));
+            }
+            let client = self.client_for(&ctx).await?;
+            let room = client.get_room(&room_id).ok_or_else(|| {
+                ErrorData::invalid_params(format!("not joined to {room_id}"), None)
+            })?;
+            let event_id = attachment.send(&room, caption).await?;
+            structured_result(&SendTextMessageResult { event_id })
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(tool, &mxid, Some(&room_id), started, None, &span, &result);
+        emit_write_notice(&result, &self.clients, &ctx, tool, Some(&room_id)).await;
+        result
+    }
+
     /// Shared body for `send_file`, `send_video`, `send_audio`.
     /// Uploads from `url`, builds the right `MessageType`, sends to
     /// `room_id`, emits the standard audit + notice envelope.

@@ -11,6 +11,7 @@
 //! the bearer-auth middleware. First tool: `whoami` — returns the MXID +
 //! device id read from the authenticated token. No Matrix calls yet.
 
+mod attachment;
 mod audit;
 mod audit_room;
 mod auth;
