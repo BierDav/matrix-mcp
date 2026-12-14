@@ -5590,7 +5590,7 @@ impl MatrixMcpService {
     }
 
     #[tool(
-        description = "Send file bytes as a Matrix attachment. For a local file, use a client that reads and encodes the file directly, such as prism matrix-send-file when available.",
+        description = "Send file bytes as a Matrix attachment. For a local file larger than a few kilobytes, do not write its base64 yourself. When the MCP gateway offers gateway__upload_file, call it for an upload URL, upload the file to that URL, and pass the ref from the upload response as body_base64.",
         annotations(
             title = "Send file bytes",
             read_only_hint = false,
@@ -8812,6 +8812,23 @@ fn missing_token_err() -> ErrorData {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Agents cannot write a large file's base64 into a tool call, so the
+    /// tool points them at the gateway's upload tool and its ref.
+    #[test]
+    fn send_file_bytes_points_at_the_upload_tool() {
+        let tool = MatrixMcpService::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == "send_file_bytes")
+            .expect("send_file_bytes is listed");
+        let description = tool.description.as_deref().unwrap_or_default();
+        assert!(
+            description.contains("gateway__upload_file"),
+            "{description}"
+        );
+        assert!(!description.contains("prism"), "{description}");
+    }
 
     #[test]
     fn default_message_limit_is_sensible() {
