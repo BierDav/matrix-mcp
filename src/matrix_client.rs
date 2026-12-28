@@ -245,34 +245,7 @@ impl MatrixClientCache {
             info!(mxid = %mxid, "no recovery key configured; managed device stays unverified");
             return;
         };
-        let complete = client
-            .encryption()
-            .cross_signing_status()
-            .await
-            .is_some_and(|s| s.is_complete());
-        if complete {
-            info!(mxid = %mxid, "managed device already holds the cross-signing keys");
-            return;
-        }
-        match client.encryption().recovery().recover(key).await {
-            Ok(()) => {
-                if let Some(me) = client.user_id() {
-                    let _ = client.encryption().request_user_identity(me).await;
-                }
-                let backup = client.encryption().backups().are_enabled().await;
-                info!(
-                    mxid = %mxid,
-                    device_id = %managed.device_id,
-                    key_backup_enabled = backup,
-                    "recovered the managed device: cross-signed, key backup key imported"
-                );
-            }
-            Err(e) => warn!(
-                mxid = %mxid,
-                error = %e,
-                "recovery with the configured recovery key failed; managed device stays unverified"
-            ),
-        }
+        recover_managed(&client, managed.user_id.as_str(), &managed.device_id, key).await;
     }
 
     /// This deployment's Secret Storage passphrase for `mxid`.
@@ -1043,6 +1016,15 @@ const PUBLISH_CEILING: Duration = Duration::from_secs(20);
 /// homeserver.
 const MANAGED_PUBLISH_CEILING: Duration = Duration::from_mins(10);
 
+/// How often [`MatrixClientCache::warm_managed`] tries to recover, and the
+/// pause between tries. `recover()` signs the device before it imports the key
+/// backup key, so one slow signature upload leaves a device that is
+/// cross-signed but reads no history. With the doubling and its ceiling the
+/// tries span about two and a half hours of a slow homeserver.
+const MANAGED_RECOVER_ATTEMPTS: u32 = 20;
+const MANAGED_RECOVER_BACKOFF: Duration = Duration::from_secs(15);
+const MANAGED_RECOVER_BACKOFF_CEILING: Duration = Duration::from_mins(10);
+
 /// How often the wait re-asks.
 ///
 /// The fault being fixed was a single check at a single moment, so this polls
@@ -1100,6 +1082,100 @@ where
         }
         tokio::time::sleep(interval).await;
     }
+}
+
+/// Import the cross-signing and key backup keys into the managed device,
+/// trying again while the homeserver is too slow or unreachable.
+async fn recover_managed(client: &Client, mxid: &str, device_id: &str, key: &str) {
+    // The SDK resumes a stored backup key in a background task after a
+    // restart; without this wait it would read as missing.
+    client
+        .encryption()
+        .wait_for_e2ee_initialization_tasks()
+        .await;
+    if managed_device_recovered(client).await {
+        info!(mxid = %mxid, "managed device already holds the cross-signing and key backup keys");
+        return;
+    }
+    let recovered = retry_with_backoff(
+        || async {
+            client.encryption().recovery().recover(key).await?;
+            Ok::<(), matrix_sdk::encryption::recovery::RecoveryError>(())
+        },
+        MANAGED_RECOVER_ATTEMPTS,
+        MANAGED_RECOVER_BACKOFF,
+        MANAGED_RECOVER_BACKOFF_CEILING,
+    )
+    .await;
+    if !recovered {
+        warn!(
+            mxid = %mxid,
+            device_id = %device_id,
+            "giving up on recovery with the configured recovery key; \
+             encrypted history stays unreadable until the next start"
+        );
+        return;
+    }
+    if let Some(me) = client.user_id() {
+        let _ = client.encryption().request_user_identity(me).await;
+    }
+    if client.encryption().backups().are_enabled().await {
+        info!(
+            mxid = %mxid,
+            device_id = %device_id,
+            "recovered the managed device: cross-signed, key backup key imported"
+        );
+    } else {
+        warn!(
+            mxid = %mxid,
+            device_id = %device_id,
+            "managed device is cross-signed, but Secret Storage or the homeserver \
+             has no key backup; encrypted history stays unreadable"
+        );
+    }
+}
+
+/// Run `attempt` until it succeeds, at most `attempts` times, doubling the
+/// pause from `backoff` up to `ceiling`. Returns whether one succeeded.
+async fn retry_with_backoff<F, Fut, E>(
+    mut attempt: F,
+    attempts: u32,
+    mut backoff: Duration,
+    ceiling: Duration,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
+    for n in 1..=attempts {
+        match attempt().await {
+            Ok(()) => return true,
+            Err(e) => warn!(
+                error = %e,
+                attempt = n,
+                attempts,
+                "recovery with the configured recovery key failed"
+            ),
+        }
+        if n < attempts {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(ceiling);
+        }
+    }
+    false
+}
+
+/// Whether the managed device needs no recovery. Cross-signing alone is not
+/// enough: an interrupted `recover()` leaves it complete without the key
+/// backup key.
+async fn managed_device_recovered(client: &Client) -> bool {
+    let encryption = client.encryption();
+    encryption
+        .cross_signing_status()
+        .await
+        .is_some_and(|s| s.is_complete())
+        && encryption.backups().are_enabled().await
 }
 
 /// Whether **Synapse** holds device keys for this client's device.
@@ -1282,6 +1358,31 @@ fn token_hash(access_token: &str) -> [u8; 32] {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[tokio::test]
+    async fn recovery_is_retried_until_it_succeeds() {
+        let calls = std::cell::Cell::new(0_u32);
+        let ms = Duration::from_millis(1);
+        let attempt = || {
+            calls.set(calls.get() + 1);
+            let ok = calls.get() == 3;
+            async move { if ok { Ok(()) } else { Err("timed out") } }
+        };
+        assert!(retry_with_backoff(attempt, 5, ms, ms).await);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn recovery_gives_up_after_the_last_attempt() {
+        let calls = std::cell::Cell::new(0_u32);
+        let ms = Duration::from_millis(1);
+        let attempt = || {
+            calls.set(calls.get() + 1);
+            async { Err::<(), _>("timed out") }
+        };
+        assert!(!retry_with_backoff(attempt, 4, ms, ms).await);
+        assert_eq!(calls.get(), 4);
+    }
+
     #[tokio::test]
     async fn a_late_publish_is_still_a_publish() {
         // The whole defect in one test. The first version checked once, 531 ms
