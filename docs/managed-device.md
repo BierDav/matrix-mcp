@@ -26,10 +26,15 @@ never falls back to the bearer.
   managed session's token and device, never with the bearer.
 - At start the server builds that client, waits up to ten minutes until the
   homeserver's `/keys/query` lists the device, then, if a recovery key is
-  configured and the device lacks the cross-signing keys, runs
+  configured and the device lacks the cross-signing or key backup keys, runs
   `recovery().recover(key)`: the same import `/setup` does. The device is then
   cross-signed and holds the key backup key, so history decrypts from key
   backup. The log says `recovered the managed device` when it worked.
+  `recover()` signs the device before it imports the key backup key, so a
+  homeserver too slow for that one upload leaves a device that looks
+  cross-signed but decrypts no history. A failed recovery is therefore tried
+  again with a growing pause (20 tries, about two and a half hours), and a
+  device without the key backup key counts as not recovered at the next start.
 - While that runs, the split-brain self-heal does not judge the device (its
   keys are still on their way up), so it cannot wipe the store it waits on.
 - `read_recent_messages` and `read_thread` wait for the key backup pull they
