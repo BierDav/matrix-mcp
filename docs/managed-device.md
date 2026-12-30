@@ -47,9 +47,7 @@ never falls back to the bearer.
 ## Who writes the session file
 
 Something with MAS admin rights, before the server starts. In the reference
-deployment an init container
-([selfhosted-platform `manifests/matrix-mcp/device-session.py`](https://gitea.quickme.at/example-cluster/selfhosted-platform))
-creates a MAS personal session with scope
+deployment an init container creates a MAS personal session with scope
 `urn:matrix:client:api:* urn:matrix:client:device:<new id>` for a new, empty
 volume, and revokes the sessions of earlier pods. Revoking ends their tokens at
 once and removes their devices, which also fences an old pod that is still
