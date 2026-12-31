@@ -7,6 +7,12 @@ All notable changes to matrix-mcp. Format: [Keep a Changelog](https://keepachang
 ## [Unreleased]
 
 ### Added
+- **Edited messages are read in their current version.** `read_recent_messages`
+  and `read_thread` returned an old page as it was first sent. A WhatsApp voice
+  message that the bridge delivered late, by editing its placeholder notice,
+  looked missing forever, and `download_attachment` refused it. Both now follow
+  the edit, and `media_state` says when old media is `pending`, permanently
+  `not_on_phone` or `failed`.
 - Release images are mirrored to `ghcr.io/jlxq0/matrix-mcp`, and the image
   carries standard OCI annotations so the package page links back to the
   repository, README and licence. The mirror is a registry-to-registry copy of
