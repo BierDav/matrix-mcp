@@ -1386,7 +1386,7 @@ fn raw_body(event: &crate::mcp::ReadEvent) -> Option<&str> {
 /// The replay-path twin of reading [`Relation::Replacement`] off the live
 /// event. `None` for anything that is not a replacement, which is what makes
 /// the `replaces` attribute mean something when it is present.
-fn replaces_of(event: &crate::mcp::ReadEvent) -> Option<String> {
+pub fn replaces_of(event: &crate::mcp::ReadEvent) -> Option<String> {
     let rel = event.event.as_ref()?.get("content")?.get("m.relates_to")?;
     if rel.get("rel_type")?.as_str()? != "m.replace" {
         return None;
@@ -2276,6 +2276,10 @@ mod tests {
             thread_event_count: None,
             untrusted_body: Some("wrapped fallback".to_owned()),
             suspicious: false,
+            replaces: None,
+            edited_by: None,
+            latest_content: None,
+            media_state: None,
         }
     }
 
@@ -3373,6 +3377,10 @@ mod tests {
             thread_event_count: None,
             untrusted_body: None,
             suspicious: false,
+            replaces: None,
+            edited_by: None,
+            latest_content: None,
+            media_state: None,
         }
     }
 

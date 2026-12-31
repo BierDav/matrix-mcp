@@ -106,6 +106,19 @@ next call. Repeat until `end_token` is `null` or the desired point is reached.
 
 `status` is one of `"plaintext"`, `"decrypted"`, `"unable_to_decrypt"`.
 
+These fields appear only when they apply:
+
+| Field | Meaning |
+|---|---|
+| `replaces` | This event is an edit of the event with this id. |
+| `edited_by` | Id of the newest edit of this event. `event` keeps the original; `untrusted_body` and `latest_content` hold the current version. |
+| `latest_content` | Current `content` of an edited event. |
+| `media_state` | For a WhatsApp bridge's notice in place of old media: `pending`, `not_on_phone` (permanently gone) or `failed`. |
+
+Edits are taken from the page itself and, for `m.notice` events, also from the
+rest of the room: bridges edit late media into such a notice, and the edit is
+usually on another page.
+
 ---
 
 ## read_thread
@@ -334,6 +347,9 @@ padded, no line breaks, so a strict decoder takes it with no fix-up.
 arrived whole. The SDK handles E2EE decryption transparently. Attachments larger than
 `MATRIX_MCP_DOWNLOAD_MAX_BYTES` (default 5 MiB) are rejected before
 any media I/O.
+
+For media that a bridge delivered late, pass the id of the original notice. If
+the media is missing, the error starts with its `media_state`.
 
 **Category:** read  
 **Params:**
